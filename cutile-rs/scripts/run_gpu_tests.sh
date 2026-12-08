@@ -207,6 +207,10 @@ run_gpu_step \
     gpu_test tile cutile-kernels variants_gpu --ignored --serial
 
 run_gpu_step \
+    "reusable transformer and experimental kernels" \
+    gpu_test tile cutile-kernels kernels_gpu --ignored --serial
+
+run_gpu_step \
     "multidimensional pointer padding" \
     gpu_test tile cutile pointer_padding --ignored
 

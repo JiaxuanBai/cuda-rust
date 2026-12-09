@@ -85,14 +85,14 @@ fn cpu_rms_norm_row(x: &[f16], w: &[f16], eps: f32) -> Vec<f32> {
         .collect()
 }
 
-fn cpu_rope_row(x: &[f16], inv_freq: &[f32], pos: usize) -> Vec<f32> {
+fn cpu_rope_row(x: &[impl Copy + Into<f32>], inv_freq: &[f32], pos: usize) -> Vec<f32> {
     let half_d = inv_freq.len();
     let mut out = vec![0.0f32; half_d * 2];
     for i in 0..half_d {
         let theta = pos as f32 * inv_freq[i];
         let (s, c) = theta.sin_cos();
-        let lo = x[i].to_f32();
-        let hi = x[half_d + i].to_f32();
+        let lo: f32 = x[i].into();
+        let hi: f32 = x[half_d + i].into();
         out[i] = lo * c - hi * s;
         out[half_d + i] = hi * c + lo * s;
     }
@@ -1049,8 +1049,11 @@ fn attention_seq_and_head_major_kernels_match_cpu() {
             "flash_attn_causal_f16",
         );
 
-        for (causal, even_k, cur_kv, cur_pos) in [(1usize, 0usize, 40usize, 8usize), (0, 1, 64, 0)]
-        {
+        for (causal, even_k, cur_kv, cur_pos) in [
+            (1usize, 0usize, 40usize, 8usize),
+            (0, 1, 64, 0),
+            (0, 0, 40, 0),
+        ] {
             let ck_h = f16_values(KV_HEADS * cur_kv * D, 5);
             let cv_h = f16_values(KV_HEADS * cur_kv * D, 23);
             let ck = upload(&ck_h, &[KV_HEADS, cur_kv, D], &stream);
@@ -1093,7 +1096,7 @@ fn attention_seq_and_head_major_kernels_match_cpu() {
                 &expected_fmha,
                 0.003,
                 0.003,
-                "fmha_causal",
+                &format!("fmha_causal causal={causal} kv_len={cur_kv}"),
             );
         }
     });
@@ -1119,9 +1122,11 @@ fn attention_prefill_and_decode_split_kernels_match_cpu() {
         let q_h = f16_values(Q_LEN * Q_HEADS * D, 3);
         let q = upload(&q_h, &[Q_LEN, Q_HEADS, D], &stream);
 
-        for (causal, even_k, kv_len, query_start) in
-            [(1usize, 0usize, 40usize, 8usize), (0, 1, 64, 0)]
-        {
+        for (causal, even_k, kv_len, query_start) in [
+            (1usize, 0usize, 40usize, 8usize),
+            (0, 1, 64, 0),
+            (0, 0, 40, 0),
+        ] {
             let k_h = f16_values(KV_HEADS * kv_len * D, 9);
             let v_h = f16_values(KV_HEADS * kv_len * D, 21);
             let k = upload(&k_h, &[KV_HEADS, kv_len, D], &stream);
@@ -1169,7 +1174,7 @@ fn attention_prefill_and_decode_split_kernels_match_cpu() {
                 &expected,
                 0.003,
                 0.003,
-                "fmha_prefill_causal",
+                &format!("fmha_prefill_causal causal={causal} kv_len={kv_len}"),
             );
 
             let mut out_gqa = api::full(f16::NAN, &[Q_LEN, Q_HEADS, D])
@@ -1200,7 +1205,7 @@ fn attention_prefill_and_decode_split_kernels_match_cpu() {
                 &expected,
                 0.003,
                 0.003,
-                "fmha_prefill_gqa",
+                &format!("fmha_prefill_gqa causal={causal} kv_len={kv_len}"),
             );
         }
 
@@ -1749,12 +1754,49 @@ fn experimental_attention_decode_kernel_grouped_matches_cpu() {
                     let sum_w: f32 = w.iter().sum();
 
                     let lse_base = ((b * H_KV + h) * GROUP + g) * NUM_SPLITS;
-                    // Split 3 starts at 192 >= S_KV=150 and takes the empty-split branch.
-                    assert!(
-                        lse_h[lse_base + 3].is_infinite() && lse_h[lse_base + 3].is_sign_negative(),
-                        "expected empty split 3 LSE == -inf, got {}",
-                        lse_h[lse_base + 3]
-                    );
+                    for split in 0..NUM_SPLITS {
+                        let label = format!(
+                            "attention_decode_kernel_grouped b={b} h={h} g={g} split={split}"
+                        );
+                        let att_start = (lse_base + split) * D;
+                        let actual_att = &att_h[att_start..att_start + D];
+                        let actual_lse = lse_h[lse_base + split];
+                        let start = split * KV_LEN_PER_SPLIT;
+                        if start >= S_KV {
+                            assert_eq!(actual_lse, f32::NEG_INFINITY, "{label} LSE");
+                            assert_close_f16(actual_att, &[0.0; D], 0.0, 0.0, &label);
+                            continue;
+                        }
+
+                        let end = (start + KV_LEN_PER_SPLIT).min(S_KV);
+                        let split_scores = &scores[start..end];
+                        let max_score = split_scores
+                            .iter()
+                            .copied()
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        let weights: Vec<f32> = split_scores
+                            .iter()
+                            .map(|score| (score - max_score).exp())
+                            .collect();
+                        let sum_weights: f32 = weights.iter().sum();
+                        let expected_lse =
+                            max_score * std::f32::consts::LOG2_E + sum_weights.log2();
+                        assert!(
+                            actual_lse.is_finite() && (actual_lse - expected_lse).abs() <= 0.002,
+                            "{label} LSE: {actual_lse} != {expected_lse}"
+                        );
+                        let expected_att: [f32; D] = std::array::from_fn(|d| {
+                            weights
+                                .iter()
+                                .enumerate()
+                                .map(|(offset, weight)| {
+                                    weight * v_h[kv_base + (start + offset) * D + d].to_f32()
+                                })
+                                .sum::<f32>()
+                                / sum_weights
+                        });
+                        assert_close_f16(actual_att, &expected_att, 0.003, 0.003, &label);
+                    }
 
                     let max_lse = (0..NUM_SPLITS)
                         .map(|s| lse_h[lse_base + s])
@@ -1869,10 +1911,7 @@ fn experimental_fused_transformer_raw_f16_matches_cpu() {
         for s in 0..SEQ_LEN {
             for h in 0..Q_HEADS {
                 let off = (s * Q_HEADS + h) * D;
-                let normed: Vec<f16> = cpu_rms_norm_row(&q_h[off..off + D], &qw_h, EPS)
-                    .into_iter()
-                    .map(f16::from_f32)
-                    .collect();
+                let normed = cpu_rms_norm_row(&q_h[off..off + D], &qw_h, EPS);
                 expected_q.extend(cpu_rope_row(&normed, &inv_freq_h, POS_START + s));
             }
         }
@@ -1890,10 +1929,7 @@ fn experimental_fused_transformer_raw_f16_matches_cpu() {
                 if (POS_START..POS_START + SEQ_LEN).contains(&s) {
                     let src_s = s - POS_START;
                     let src_off = (src_s * KV_HEADS + h) * D;
-                    let normed: Vec<f16> = cpu_rms_norm_row(&k_h[src_off..src_off + D], &kw_h, EPS)
-                        .into_iter()
-                        .map(f16::from_f32)
-                        .collect();
+                    let normed = cpu_rms_norm_row(&k_h[src_off..src_off + D], &kw_h, EPS);
                     let expected_k = cpu_rope_row(&normed, &inv_freq_h, s);
                     assert_close_f16(
                         &k_cache_h[cache_off..cache_off + D],
@@ -1957,10 +1993,7 @@ fn experimental_fused_transformer_raw_f16_matches_cpu() {
 
         for h in 0..Q_HEADS {
             let off = h * D;
-            let normed: Vec<f16> = cpu_rms_norm_row(&qkv_h[off..off + D], &qw_h, EPS)
-                .into_iter()
-                .map(f16::from_f32)
-                .collect();
+            let normed = cpu_rms_norm_row(&qkv_h[off..off + D], &qw_h, EPS);
             let expected = cpu_rope_row(&normed, &inv_freq_h, DEC_POS);
             assert_close_f16(
                 &q_out_dec_h[off..off + D],
@@ -1979,10 +2012,7 @@ fn experimental_fused_transformer_raw_f16_matches_cpu() {
                 if s == DEC_POS {
                     let k_off = k_base + h * D;
                     let v_off = v_base + h * D;
-                    let normed: Vec<f16> = cpu_rms_norm_row(&qkv_h[k_off..k_off + D], &kw_h, EPS)
-                        .into_iter()
-                        .map(f16::from_f32)
-                        .collect();
+                    let normed = cpu_rms_norm_row(&qkv_h[k_off..k_off + D], &kw_h, EPS);
                     let expected_k = cpu_rope_row(&normed, &inv_freq_h, DEC_POS);
                     assert_close_f16(
                         &k_cache_dec_h[cache_off..cache_off + D],
